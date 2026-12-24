@@ -1412,13 +1412,18 @@ public class JpaUserProvider implements UserProvider, UserCredentialStore, JpaUs
         userRolesBodyRepresentation.setFilterAttributes(attributesMapToRepresentation(attributes));
         userRolesBodyRepresentation.setFirst(firstResult);
         userRolesBodyRepresentation.setMax(maxResults);
-        return getUserRoleModels(realm, userRolesBodyRepresentation).map(UserRoleModel::getUser);
+        // This is the standard user search used by the admin users endpoint, so the admin permissions must be applied.
+        return getUserRoleModels(realm, userRolesBodyRepresentation, true).map(UserRoleModel::getUser);
     }
 
     private Stream<UserRoleModel> getUserRoleModels(RealmModel realm, UserRolesBodyRepresentation representation) {
+        return getUserRoleModels(realm, representation, false);
+    }
+
+    private Stream<UserRoleModel> getUserRoleModels(RealmModel realm, UserRolesBodyRepresentation representation, boolean applyAuthorization) {
         CriteriaBuilder builder = em.getCriteriaBuilder();
         CriteriaQuery<UserEntity> queryBuilder = builder.createQuery(UserEntity.class);
-        GetQuery result = getQuery(realm, representation, builder, queryBuilder);
+        GetQuery result = getQuery(realm, representation, builder, queryBuilder, applyAuthorization);
         final From<?, UserEntity> from = result.from();
         final Map<String, List<String>> customLongValueSearchAttributes = result.customLongValueSearchAttributes();
         final Map<String, List<RoleModel>> rolesByUserId = result.rolesByUserId();
@@ -1464,7 +1469,7 @@ public class JpaUserProvider implements UserProvider, UserCredentialStore, JpaUs
     private Long getUserRoleModelsCount(RealmModel realm, UserRolesBodyRepresentation representation) {
         CriteriaBuilder builder = em.getCriteriaBuilder();
         CriteriaQuery<Long> queryBuilder = builder.createQuery(Long.class);
-        GetQuery result = getQuery(realm, representation, builder, queryBuilder);
+        GetQuery result = getQuery(realm, representation, builder, queryBuilder, false);
         // CustomLongValueSearchAttributes is not supported at the moment.
         if (!result.customLongValueSearchAttributes().isEmpty()) {
             return -1L;
@@ -1482,7 +1487,7 @@ public class JpaUserProvider implements UserProvider, UserCredentialStore, JpaUs
 
     @SuppressWarnings("unchecked")
     private GetQuery getQuery (RealmModel realm, UserRolesBodyRepresentation representation, CriteriaBuilder builder,
-                               CriteriaQuery<?> queryBuilder) {
+                               CriteriaQuery<?> queryBuilder, boolean applyAuthorization) {
         List<Predicate> predicates = new ArrayList<>();
         From<?, UserEntity> from;
 
@@ -1534,6 +1539,11 @@ public class JpaUserProvider implements UserProvider, UserCredentialStore, JpaUs
         predicates.addAll(predicates(representation.getFilterAttributes(), from, customLongValueSearchAttributes));
         // End of baseline predicates
 
+        // Add the admin permissions filters (fine-grained admin permissions v2) when the caller asks for them
+        if (applyAuthorization) {
+            predicates.addAll(AdminPermissionsSchema.SCHEMA.applyAuthorizationFilters(session, AdminPermissionsSchema.USERS, this, realm, builder, queryBuilder, from));
+        }
+        // End of admin permissions filters
 
         // Add group permissions if needed
         Set<String> userGroups = (Set<String>) session.getAttribute(UserModel.GROUPS);

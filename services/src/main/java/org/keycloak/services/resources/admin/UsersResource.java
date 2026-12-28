@@ -59,6 +59,7 @@ import org.keycloak.models.light.LightweightUserAdapter;
 import org.keycloak.models.utils.ModelToRepresentation;
 import org.keycloak.models.utils.RepresentationToModel;
 import org.keycloak.policy.PasswordPolicyNotMetException;
+import org.keycloak.representations.idm.CredentialRepresentation;
 import org.keycloak.representations.idm.ErrorRepresentation;
 import org.keycloak.representations.idm.UserRepresentation;
 import org.keycloak.services.ErrorResponse;
@@ -69,6 +70,7 @@ import org.keycloak.services.resources.admin.fgap.UserPermissionEvaluator;
 import org.keycloak.services.util.DateUtil;
 import org.keycloak.userprofile.UserProfile;
 import org.keycloak.userprofile.UserProfileProvider;
+import org.keycloak.utils.GroupUtils;
 import org.keycloak.utils.SearchQueryUtils;
 
 import org.eclipse.microprofile.openapi.annotations.Operation;
@@ -169,9 +171,14 @@ public class UsersResource {
             RepresentationToModel.createFederatedIdentities(rep, session, realm, user);
             RepresentationToModel.createGroups(session, rep, realm, user, (g) -> {
                 auth.groups().requireManageMembership(g);
+                GroupUtils.checkAdminGroupRoles(g, auth);
                 user.joinGroup(g);
             });
 
+            if (rep.getCredentials() != null && rep.getCredentials().stream()
+                    .anyMatch(c -> c.getType() == null || CredentialRepresentation.PASSWORD.equals(c.getType()))) {
+                auth.users().requireResetPassword(user);
+            }
             RepresentationToModel.createCredentials(rep, session, realm, user, true);
             RepresentationToModel.createVerifiableCredentials(rep, session, user);
             adminEvent.operation(OperationType.CREATE).resourcePath(session.getContext().getUri(), user.getId()).representation(rep).success();
@@ -212,6 +219,7 @@ public class UsersResource {
         for (GroupModel group : groups) {
             auth.groups().requireManageMembers(group);
             auth.groups().requireManageMembership(group);
+            GroupUtils.checkAdminGroupRoles(group, auth);
         }
 
         return true;
@@ -457,15 +465,7 @@ public class UsersResource {
             addCreatedTimestampConditions(parameters, createdAfter, createdBefore);
             // search /users equivalent to this doesn't include service-accounts so counting shouldn't as well
             parameters.put(UserModel.INCLUDE_SERVICE_ACCOUNT, "false");
-            if (userPermissionEvaluator.canView()) {
-                return session.users().getUsersCount(realm, parameters);
-            } else {
-                if (Profile.isFeatureEnabled(Profile.Feature.ADMIN_FINE_GRAINED_AUTHZ)) {
-                    return session.users().getUsersCount(realm, parameters, auth.groups().getGroupIdsWithViewPermission());
-                } else {
-                    return session.users().getUsersCount(realm, parameters);
-                }
-            }
+            return countUsers(parameters, userPermissionEvaluator);
         } else if (last != null || first != null || email != null || username != null || emailVerified != null
                 || idpAlias != null || idpUserId != null || enabled != null || exact != null || !searchAttributes.isEmpty()
                 || createdAfter != null || createdBefore != null) {
@@ -501,29 +501,29 @@ public class UsersResource {
             parameters.putAll(searchAttributes);
             // search /users equivalent to this does include service-accounts so we should be explicit
             parameters.put(UserModel.INCLUDE_SERVICE_ACCOUNT, "true");
-            if (userPermissionEvaluator.canView()) {
-                return session.users().getUsersCount(realm, parameters);
-            } else {
-                if (Profile.isFeatureEnabled(Profile.Feature.ADMIN_FINE_GRAINED_AUTHZ)) {
-                    return session.users().getUsersCount(realm, parameters, auth.groups().getGroupIdsWithViewPermission());
-                } else {
-                    return session.users().getUsersCount(realm, parameters);
-                }
-            }
+            return countUsers(parameters, userPermissionEvaluator);
         } else {
             Map<String, String> parameters = new HashMap<>();
             // list /users equivalent to this doesn't include service-accounts so counting shouldn't as well
             parameters.put(UserModel.INCLUDE_SERVICE_ACCOUNT, "false");
-            if (userPermissionEvaluator.canView()) {
-                return session.users().getUsersCount(realm, parameters);
-            } else {
-                if (Profile.isFeatureEnabled(Profile.Feature.ADMIN_FINE_GRAINED_AUTHZ)) {
-                    return session.users().getUsersCount(realm, parameters, auth.groups().getGroupIdsWithViewPermission());
-                } else {
-                    return session.users().getUsersCount(realm, parameters);
-                }
-            }
+            return countUsers(parameters, userPermissionEvaluator);
         }
+    }
+
+    /**
+     * Count users with the same visibility rules as {@link #getUsers}.
+     * Callers who can view all users get an unrestricted count. FGAP v2 realms apply authorization filters in the
+     * provider. FGAP v1 restricts to groups with view-members. Otherwise a caller without view permission sees no
+     * users on the list endpoint, so the count is {@code 0}.
+     */
+    private int countUsers(Map<String, String> parameters, UserPermissionEvaluator userPermissionEvaluator) {
+        if (userPermissionEvaluator.canView() || AdminPermissionsSchema.SCHEMA.isAdminPermissionsEnabled(realm)) {
+            return session.users().getUsersCount(realm, parameters);
+        }
+        if (Profile.isFeatureEnabled(Profile.Feature.ADMIN_FINE_GRAINED_AUTHZ)) {
+            return session.users().getUsersCount(realm, parameters, auth.groups().getGroupIdsWithViewPermission());
+        }
+        return 0;
     }
 
     /**

@@ -277,6 +277,7 @@ public class OrganizationGroupResource {
 
                 // Move the group if it's not already a child of this group
                 if (!Objects.equals(child.getParentId(), group.getId())) {
+                    GroupUtils.checkAdminGroupRoles(group, auth);
                     session.groups().moveGroup(realm, child, group);
                 }
                 adminEvent.operation(OperationType.UPDATE);
@@ -379,6 +380,8 @@ public class OrganizationGroupResource {
         if (user.isMemberOf(group)) {
             throw ErrorResponse.error("User is already a member of the group", Response.Status.CONFLICT);
         }
+
+        GroupUtils.checkAdminGroupRoles(group, auth);
 
         try {
             user.joinGroup(group);

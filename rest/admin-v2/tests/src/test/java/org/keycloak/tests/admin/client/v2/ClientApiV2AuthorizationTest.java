@@ -312,6 +312,19 @@ public class ClientApiV2AuthorizationTest extends AbstractClientApiV2Test {
         try (var response = getClientApi(queryClientsAdminClient, getRealmName(), "test-update-view").createOrUpdateClient(viewRep)) {
             assertEquals(403, response.getStatus(), "Expected 403 Forbidden when updating client without access");
         }
+        
+        try (var response = getClientApi(noAccessAdminClient, getRealmName(), "test-update-view").createOrUpdateClient(viewRep)) {
+            assertEquals(403, response.getStatus(), "Expected 403 Forbidden when updating client without access");
+        }
+        
+        // having a mismatched or non-existing client id should not change the response code
+        try (var response = getClientApi(noAccessAdminClient, getRealmName(), "does not exist").createOrUpdateClient(viewRep)) {
+            assertEquals(403, response.getStatus(), "Expected 403 Forbidden when updating client without access");
+        }
+        viewRep.setClientId("does not exist");
+        try (var response = getClientApi(noAccessAdminClient, getRealmName(), "test-update-view").createOrUpdateClient(viewRep)) {
+            assertEquals(403, response.getStatus(), "Expected 403 Forbidden when updating client without access");
+        }
     }
 
     /**
@@ -415,10 +428,9 @@ public class ClientApiV2AuthorizationTest extends AbstractClientApiV2Test {
             .map(f -> f.get(0))
             .orElseThrow(() -> new AssertionError("Cannot find admin permissions client"));
 
+        // the client is internal, so the request is rejected by the permission check the same way it is for realm-management
         try (var response = getClientApi(realmAdminAdminClient, getRealmName(), adminPermissionsClientRep.getClientId()).deleteClient()) {
-            assertThat(response.getStatus(), is(400));
-            var body = response.readEntity(String.class);
-            assertThat(body, containsString("Could not delete client"));
+            assertThat(response.getStatus(), is(403));
         }
 
         // Verify the client still exists (was not deleted)
@@ -539,7 +551,7 @@ public class ClientApiV2AuthorizationTest extends AbstractClientApiV2Test {
             assertThat(response.readEntity(String.class), containsString("HTTP 403 Forbidden"));
         }
     }
-
+    
     private OIDCClientRepresentation createClientRep(String clientId, String... roles) {
         OIDCClientRepresentation rep = new OIDCClientRepresentation();
         rep.setClientId(clientId);

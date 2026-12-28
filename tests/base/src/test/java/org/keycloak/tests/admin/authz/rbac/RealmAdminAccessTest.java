@@ -1,7 +1,9 @@
 package org.keycloak.tests.admin.authz.rbac;
 
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
+import java.util.stream.Collectors;
 
 import jakarta.ws.rs.ForbiddenException;
 import jakarta.ws.rs.core.Response;
@@ -10,7 +12,10 @@ import jakarta.ws.rs.core.Response.Status;
 import org.keycloak.TokenVerifier;
 import org.keycloak.admin.client.Keycloak;
 import org.keycloak.admin.client.resource.ClientResource;
+import org.keycloak.admin.client.resource.OrganizationResource;
 import org.keycloak.admin.client.resource.RealmResource;
+import org.keycloak.admin.client.resource.RoleMappingResource;
+import org.keycloak.admin.client.resource.RoleResource;
 import org.keycloak.common.VerificationException;
 import org.keycloak.models.AdminRoles;
 import org.keycloak.models.Constants;
@@ -25,6 +30,8 @@ import org.keycloak.representations.idm.ClientScopeRepresentation;
 import org.keycloak.representations.idm.GroupRepresentation;
 import org.keycloak.representations.idm.IdentityProviderMapperRepresentation;
 import org.keycloak.representations.idm.IdentityProviderRepresentation;
+import org.keycloak.representations.idm.OrganizationDomainRepresentation;
+import org.keycloak.representations.idm.OrganizationRepresentation;
 import org.keycloak.representations.idm.ProtocolMapperRepresentation;
 import org.keycloak.representations.idm.RealmRepresentation;
 import org.keycloak.representations.idm.RoleRepresentation;
@@ -33,6 +40,7 @@ import org.keycloak.testframework.admin.AdminClientFactory;
 import org.keycloak.testframework.annotations.InjectAdminClientFactory;
 import org.keycloak.testframework.annotations.KeycloakIntegrationTest;
 import org.keycloak.testframework.realm.ClientBuilder;
+import org.keycloak.testframework.realm.GroupBuilder;
 import org.keycloak.testframework.realm.RoleBuilder;
 import org.keycloak.testframework.realm.UserBuilder;
 import org.keycloak.testframework.util.ApiUtil;
@@ -65,6 +73,114 @@ public class RealmAdminAccessTest extends AbstractAdminRBACTest {
             runAs(realmName, client.getClientId(), username, userClient -> {
                 userClient.realm(realmName).clients().findAll();
             });
+        });
+    }
+
+    @Test
+    public void testGroupsInRoleFiltersGroupsCallerCannotView() {
+        String realmName = "test-realm";
+        RealmResource testRealm = createRealm(adminClient, realmName);
+
+        testRealm.roles().create(RoleBuilder.create().name("shared-role").build());
+
+        ClientRepresentation appClient = new ClientRepresentation();
+        appClient.setClientId("app1");
+        appClient.setEnabled(true);
+        String appClientId;
+        try (Response response = testRealm.clients().create(appClient)) {
+            appClientId = ApiUtil.getCreatedId(response);
+        }
+        testRealm.clients().get(appClientId).roles().create(RoleBuilder.create().name("app-role").build());
+
+        GroupRepresentation secretGroup = new GroupRepresentation();
+        secretGroup.setName("secret-group");
+        secretGroup.setAttributes(Map.of("cost-center", List.of("CONFIDENTIAL-4471")));
+        String secretGroupId;
+        try (Response response = testRealm.groups().add(secretGroup)) {
+            secretGroupId = ApiUtil.getCreatedId(response);
+        }
+        GroupRepresentation visibleGroup = new GroupRepresentation();
+        visibleGroup.setName("visible-group");
+        String visibleGroupId;
+        try (Response response = testRealm.groups().add(visibleGroup)) {
+            visibleGroupId = ApiUtil.getCreatedId(response);
+        }
+
+        RoleRepresentation sharedRole = testRealm.roles().get("shared-role").toRepresentation();
+        RoleRepresentation appRole = testRealm.clients().get(appClientId).roles().get("app-role").toRepresentation();
+        testRealm.groups().group(secretGroupId).roles().realmLevel().add(List.of(sharedRole));
+        testRealm.groups().group(secretGroupId).roles().clientLevel(appClientId).add(List.of(appRole));
+        testRealm.groups().group(visibleGroupId).roles().realmLevel().add(List.of(sharedRole));
+
+        // Delegated admin can search groups and view the role containers, but cannot view any group.
+        String username = "limited-admin";
+        createUser(testRealm, username);
+        grantRealmManagementRole(testRealm, username, AdminRoles.QUERY_GROUPS);
+        grantRealmManagementRole(testRealm, username, AdminRoles.VIEW_REALM);
+        grantRealmManagementRole(testRealm, username, AdminRoles.VIEW_CLIENTS);
+
+        // A full-access admin still sees every group holding the role (no regression).
+        Set<String> groupsForFullAdmin = testRealm.roles().get("shared-role").getRoleGroupMembers().stream()
+                .map(GroupRepresentation::getName).collect(Collectors.toSet());
+        assertEquals(Set.of("secret-group", "visible-group"), groupsForFullAdmin);
+
+        runAs(realmName, "admin-cli", username, userClient -> {
+            RealmResource realm = userClient.realm(realmName);
+
+            // Control: the same caller is denied direct access to the groups.
+            assertForbidden("delegated admin must not view a group directly",
+                    () -> realm.groups().group(secretGroupId).toRepresentation());
+
+            // The role-groups endpoints must not disclose groups the caller cannot view,
+            // including with full representations (attributes and role mappings).
+            assertTrue(realm.roles().get("shared-role").getRoleGroupMembers(false, 0, 100).isEmpty(),
+                    "realm role groups endpoint disclosed groups the caller cannot view");
+            String appId = realm.clients().findByClientId("app1").get(0).getId();
+            assertTrue(realm.clients().get(appId).roles().get("app-role").getRoleGroupMembers(false, 0, 100).isEmpty(),
+                    "client role groups endpoint disclosed groups the caller cannot view");
+        });
+
+        // Once the delegated admin is allowed to view groups, the same endpoints must return them:
+        // the filter tightens access without over-restricting an authorized caller.
+        grantRealmManagementRole(testRealm, username, AdminRoles.VIEW_USERS);
+
+        runAs(realmName, "admin-cli", username, userClient -> {
+            RealmResource realm = userClient.realm(realmName);
+
+            realm.groups().group(secretGroupId).toRepresentation();
+
+            GroupRepresentation secret = realm.roles().get("shared-role").getRoleGroupMembers(false, 0, 100).stream()
+                    .filter(g -> "secret-group".equals(g.getName())).findFirst().orElseThrow();
+            assertEquals(Set.of("secret-group", "visible-group"),
+                    realm.roles().get("shared-role").getRoleGroupMembers(false, 0, 100).stream()
+                            .map(GroupRepresentation::getName).collect(Collectors.toSet()));
+            // A caller allowed to view the group and the mapped roles sees them in the full representation.
+            assertEquals(List.of("shared-role"), secret.getRealmRoles());
+            assertEquals(Map.of("app1", List.of("app-role")), secret.getClientRoles());
+
+            String appId = realm.clients().findByClientId("app1").get(0).getId();
+            Set<String> clientRoleGroups = realm.clients().get(appId).roles().get("app-role").getRoleGroupMembers(false, 0, 100).stream()
+                    .map(GroupRepresentation::getName).collect(Collectors.toSet());
+            assertEquals(Set.of("secret-group"), clientRoleGroups);
+        });
+
+        // A caller allowed to view the group but not a role mapped to it must not see that role in
+        // the representation: the group's app-role (client role) is filtered out because this admin
+        // cannot view the client or map the role.
+        String roleLimited = "role-limited-admin";
+        createUser(testRealm, roleLimited);
+        grantRealmManagementRole(testRealm, roleLimited, AdminRoles.VIEW_REALM);
+        grantRealmManagementRole(testRealm, roleLimited, AdminRoles.VIEW_USERS);
+
+        runAs(realmName, "admin-cli", roleLimited, userClient -> {
+            RealmResource realm = userClient.realm(realmName);
+
+            GroupRepresentation secret = realm.roles().get("shared-role").getRoleGroupMembers(false, 0, 100).stream()
+                    .filter(g -> "secret-group".equals(g.getName())).findFirst().orElseThrow();
+
+            assertEquals(List.of("shared-role"), secret.getRealmRoles());
+            assertTrue(secret.getClientRoles() == null || secret.getClientRoles().isEmpty(),
+                    "client role mapping the caller cannot view must be filtered from the group representation");
         });
     }
 
@@ -341,6 +457,172 @@ public class RealmAdminAccessTest extends AbstractAdminRBACTest {
                 grantRealmManagementRole(attackerClient.realm(realmName), attackerName, AdminRoles.MANAGE_CLIENTS);
             });
         });
+    }
+
+    @Test
+    public void testManageUsersAdminCannotGrantCompositeWrappingRealmAdmin() {
+        String realmName = "test-realm";
+        RealmResource testRealm = createRealm(adminClient, realmName);
+        String attackerName = "limited-admin";
+        createUser(testRealm, attackerName);
+        UserRepresentation target = createUser(testRealm, "target-user");
+
+        grantRealmManagementRole(testRealm, attackerName, AdminRoles.MANAGE_USERS);
+
+        ClientRepresentation mgmtClient = testRealm.clients().findByClientId(Constants.REALM_MANAGEMENT_CLIENT_ID).get(0);
+        RoleRepresentation realmAdminRole = testRealm.clients().get(mgmtClient.getId()).roles().get(AdminRoles.REALM_ADMIN).toRepresentation();
+
+        // full admin creates composite-wrapper -> realm-admin and outer-wrapper -> composite-wrapper
+        testRealm.roles().create(RoleBuilder.create().name("composite-wrapper").build());
+        testRealm.roles().get("composite-wrapper").addComposites(List.of(realmAdminRole));
+        RoleRepresentation wrapper = testRealm.roles().get("composite-wrapper").toRepresentation();
+        testRealm.roles().create(RoleBuilder.create().name("outer-wrapper").build());
+        testRealm.roles().get("outer-wrapper").addComposites(List.of(wrapper));
+        RoleRepresentation outerWrapper = testRealm.roles().get("outer-wrapper").toRepresentation();
+
+        // client role wrapping realm-admin
+        ClientRepresentation wrapperClient = ClientBuilder.create("wrapper-client").build();
+        try (Response response = testRealm.clients().create(wrapperClient)) {
+            wrapperClient.setId(ApiUtil.getCreatedId(response));
+        }
+        testRealm.clients().get(wrapperClient.getId()).roles().create(RoleBuilder.create().name("client-wrapper").build());
+        testRealm.clients().get(wrapperClient.getId()).roles().get("client-wrapper").addComposites(List.of(realmAdminRole));
+        RoleRepresentation clientWrapper = testRealm.clients().get(wrapperClient.getId()).roles().get("client-wrapper").toRepresentation();
+
+        // composite wrapping a plain role, which manage-users is allowed to grant
+        testRealm.roles().create(RoleBuilder.create().name("plain-role").build());
+        RoleRepresentation plainRole = testRealm.roles().get("plain-role").toRepresentation();
+        testRealm.roles().create(RoleBuilder.create().name("harmless-wrapper").build());
+        testRealm.roles().get("harmless-wrapper").addComposites(List.of(plainRole));
+        RoleRepresentation harmlessWrapper = testRealm.roles().get("harmless-wrapper").toRepresentation();
+
+        runAs(realmName, attackerName, attackerClient -> {
+            RoleMappingResource targetRoles = attackerClient.realm(realmName).users().get(target.getId()).roles();
+            assertForbidden("manage-users admin should not grant realm-admin directly",
+                    () -> targetRoles.clientLevel(mgmtClient.getId()).add(List.of(realmAdminRole)));
+            assertForbidden("manage-users admin should not grant a composite wrapping realm-admin",
+                    () -> targetRoles.realmLevel().add(List.of(wrapper)));
+            assertForbidden("manage-users admin should not grant a nested composite wrapping realm-admin",
+                    () -> targetRoles.realmLevel().add(List.of(outerWrapper)));
+            assertForbidden("manage-users admin should not grant a client composite wrapping realm-admin",
+                    () -> targetRoles.clientLevel(wrapperClient.getId()).add(List.of(clientWrapper)));
+            // a composite wrapping a plain role can still be granted
+            targetRoles.realmLevel().add(List.of(harmlessWrapper));
+        });
+
+        List<String> effective = testRealm.users().get(target.getId()).roles().clientLevel(mgmtClient.getId()).listEffective()
+                .stream().map(RoleRepresentation::getName).toList();
+        assertFalse(effective.contains(AdminRoles.REALM_ADMIN));
+        assertTrue(testRealm.users().get(target.getId()).roles().realmLevel().listAll().stream()
+                .map(RoleRepresentation::getName).toList().contains("harmless-wrapper"));
+    }
+
+    @Test
+    public void testManageRealmAdminCannotAddCompositeWrappingRealmAdminToExistingRole() {
+        String realmName = "test-realm";
+        RealmResource testRealm = createRealm(adminClient, realmName);
+        String attackerName = "limited-admin";
+        createUser(testRealm, attackerName);
+
+        // only manage-realm: no manage-users, no realm-admin
+        grantRealmManagementRole(testRealm, attackerName, AdminRoles.MANAGE_REALM);
+
+        ClientRepresentation mgmtClient = testRealm.clients().findByClientId(Constants.REALM_MANAGEMENT_CLIENT_ID).get(0);
+        RoleRepresentation realmAdminRole = testRealm.clients().get(mgmtClient.getId()).roles().get(AdminRoles.REALM_ADMIN).toRepresentation();
+
+        // a widely assigned tenant role that an attacker would want to retroactively elevate
+        testRealm.roles().create(RoleBuilder.create().name("employee").build());
+        UserRepresentation existingHolder = createUser(testRealm, "existing-employee");
+        grantRealmRole(testRealm, existingHolder, "employee");
+
+        // full admin creates composite-wrapper -> realm-admin and outer-wrapper -> composite-wrapper
+        testRealm.roles().create(RoleBuilder.create().name("composite-wrapper").build());
+        testRealm.roles().get("composite-wrapper").addComposites(List.of(realmAdminRole));
+        RoleRepresentation wrapper = testRealm.roles().get("composite-wrapper").toRepresentation();
+        testRealm.roles().create(RoleBuilder.create().name("outer-wrapper").build());
+        testRealm.roles().get("outer-wrapper").addComposites(List.of(wrapper));
+        RoleRepresentation outerWrapper = testRealm.roles().get("outer-wrapper").toRepresentation();
+
+        // client role wrapping realm-admin
+        ClientRepresentation wrapperClient = ClientBuilder.create("wrapper-client").build();
+        try (Response response = testRealm.clients().create(wrapperClient)) {
+            wrapperClient.setId(ApiUtil.getCreatedId(response));
+        }
+        testRealm.clients().get(wrapperClient.getId()).roles().create(RoleBuilder.create().name("client-wrapper").build());
+        testRealm.clients().get(wrapperClient.getId()).roles().get("client-wrapper").addComposites(List.of(realmAdminRole));
+        RoleRepresentation clientWrapper = testRealm.clients().get(wrapperClient.getId()).roles().get("client-wrapper").toRepresentation();
+
+        // composite wrapping a plain role, which manage-realm is allowed to add as a composite
+        testRealm.roles().create(RoleBuilder.create().name("plain-role").build());
+        RoleRepresentation plainRole = testRealm.roles().get("plain-role").toRepresentation();
+        testRealm.roles().create(RoleBuilder.create().name("harmless-wrapper").build());
+        testRealm.roles().get("harmless-wrapper").addComposites(List.of(plainRole));
+        RoleRepresentation harmlessWrapper = testRealm.roles().get("harmless-wrapper").toRepresentation();
+
+        runAs(realmName, attackerName, attackerClient -> {
+            RoleResource employeeRole = attackerClient.realm(realmName).roles().get("employee");
+            assertForbidden("manage-realm admin should not add realm-admin as a composite directly",
+                    () -> employeeRole.addComposites(List.of(realmAdminRole)));
+            assertForbidden("manage-realm admin should not add a composite wrapping realm-admin",
+                    () -> employeeRole.addComposites(List.of(wrapper)));
+            assertForbidden("manage-realm admin should not add a nested composite wrapping realm-admin",
+                    () -> employeeRole.addComposites(List.of(outerWrapper)));
+            assertForbidden("manage-realm admin should not add a client composite wrapping realm-admin",
+                    () -> employeeRole.addComposites(List.of(clientWrapper)));
+            // a composite wrapping a plain role can still be added
+            employeeRole.addComposites(List.of(harmlessWrapper));
+        });
+
+        // existing holders of the tenant role must not have gained realm-admin
+        List<String> effective = testRealm.users().get(existingHolder.getId()).roles().clientLevel(mgmtClient.getId()).listEffective()
+                .stream().map(RoleRepresentation::getName).toList();
+        assertFalse(effective.contains(AdminRoles.REALM_ADMIN));
+        assertTrue(testRealm.roles().get("employee").getRoleComposites().stream()
+                .map(RoleRepresentation::getName).toList().contains("harmless-wrapper"));
+    }
+
+    @Test
+    public void testMasterManageUsersAdminCannotGrantCompositeWrappingOtherRealmAdminRoles() {
+        String realmName = "test-realm";
+        createRealm(adminClient, realmName);
+        RealmResource master = masterRealm.admin();
+        UserRepresentation target = createUser(master, "target-user");
+
+        // master user with manage-users on master realm only
+        grantMasterRealmManagementRole(masterRealm.getName(), masterUser.getUsername(), AdminRoles.MANAGE_USERS);
+
+        // master realm composite wrapping the test-realm manage-realm role in master
+        ClientRepresentation testRealmClient = master.clients().findByClientId(realmName + "-realm").get(0);
+        RoleRepresentation testRealmManageRealmRole = master.clients().get(testRealmClient.getId()).roles().get(AdminRoles.MANAGE_REALM).toRepresentation();
+        master.roles().create(RoleBuilder.create().name("composite-wrapper").build());
+        master.roles().get("composite-wrapper").addComposites(List.of(testRealmManageRealmRole));
+        RoleRepresentation wrapper = master.roles().get("composite-wrapper").toRepresentation();
+
+        // master realm composite wrapping the master 'admin' role
+        RoleRepresentation adminRole = master.roles().get(AdminRoles.ADMIN).toRepresentation();
+        master.roles().create(RoleBuilder.create().name("admin-wrapper").build());
+        master.roles().get("admin-wrapper").addComposites(List.of(adminRole));
+        RoleRepresentation adminWrapper = master.roles().get("admin-wrapper").toRepresentation();
+
+        try {
+            runAs(masterRealm.getName(), masterUser.getUsername(), userClient -> {
+                RoleMappingResource targetRoles = userClient.realm(masterRealm.getName()).users().get(target.getId()).roles();
+                assertForbidden("master manage-users admin should not grant another realm's manage-realm directly",
+                        () -> targetRoles.clientLevel(testRealmClient.getId()).add(List.of(testRealmManageRealmRole)));
+                assertForbidden("master manage-users admin should not grant a composite wrapping another realm's manage-realm",
+                        () -> targetRoles.realmLevel().add(List.of(wrapper)));
+                assertForbidden("master manage-users admin should not grant a composite wrapping the admin role",
+                        () -> targetRoles.realmLevel().add(List.of(adminWrapper)));
+            });
+
+            List<String> effective = master.users().get(target.getId()).roles().clientLevel(testRealmClient.getId()).listEffective()
+                    .stream().map(RoleRepresentation::getName).toList();
+            assertFalse(effective.contains(AdminRoles.MANAGE_REALM));
+        } finally {
+            master.roles().deleteRole("composite-wrapper");
+            master.roles().deleteRole("admin-wrapper");
+            master.users().get(target.getId()).remove();
+        }
     }
 
     @Test
@@ -734,7 +1016,7 @@ public class RealmAdminAccessTest extends AbstractAdminRBACTest {
                     "Non-manage-realm user should not be able to enable allowAdminRoleMapping");
         });
     }
-    
+
     @Test
     public void testCompositeRealmRoleWithAdminSubRolesNotStrippedFromToken() {
         String realmName = "test-realm";
@@ -1195,6 +1477,7 @@ public class RealmAdminAccessTest extends AbstractAdminRBACTest {
             assertEquals(Status.CREATED.getStatusCode(), response.getStatus());
             tokenClient.setId(ApiUtil.getCreatedId(response));
         }
+        addAdminApiScope(testRealm, tokenClient.getId());
         testRealm.clients().get(tokenClient.getId()).addOptionalClientScope(viewClientsScope.getId());
         testRealm.clients().get(tokenClient.getId()).addOptionalClientScope(viewUsersScope.getId());
 
@@ -1237,6 +1520,7 @@ public class RealmAdminAccessTest extends AbstractAdminRBACTest {
             assertEquals(Status.CREATED.getStatusCode(), response.getStatus());
             client.setId(ApiUtil.getCreatedId(response));
         }
+        addAdminApiScope(realm, client.getId());
         return client;
     }
 
@@ -1252,7 +1536,306 @@ public class RealmAdminAccessTest extends AbstractAdminRBACTest {
             assertEquals(Status.CREATED.getStatusCode(), response.getStatus());
             client.setId(ApiUtil.getCreatedId(response));
         }
+        addAdminApiScope(realm, client.getId());
         return client;
+    }
+
+    @Test
+    public void testManageUsersAdminCannotJoinUserToAdminGroup() {
+        String realmName = "test-realm";
+        RealmResource testRealm = createRealm(adminClient, realmName);
+        String attackerName = "limited-admin";
+        createUser(testRealm, attackerName);
+        grantRealmManagementRole(testRealm, attackerName, AdminRoles.MANAGE_USERS);
+
+        GroupRepresentation adminGroup = new GroupRepresentation();
+        adminGroup.setName("realm-admin-group");
+        try (Response response = testRealm.groups().add(adminGroup)) {
+            adminGroup.setId(ApiUtil.getCreatedId(response));
+        }
+        grantRealmManagementRole(testRealm, adminGroup, AdminRoles.REALM_ADMIN);
+
+        UserRepresentation victim = createUser(testRealm, "target-user");
+
+        assertThrows(ForbiddenException.class, () -> {
+            runAs(realmName, "admin-cli", attackerName, attackerClient -> {
+                attackerClient.realm(realmName).users().get(victim.getId()).joinGroup(adminGroup.getId());
+            });
+        });
+    }
+
+    @Test
+    public void testManageUsersAdminCanJoinUserToNonAdminGroup() {
+        String realmName = "test-realm";
+        RealmResource testRealm = createRealm(adminClient, realmName);
+        String adminName = "limited-admin";
+        createUser(testRealm, adminName);
+        grantRealmManagementRole(testRealm, adminName, AdminRoles.MANAGE_USERS);
+
+        GroupRepresentation safeGroup = new GroupRepresentation();
+        safeGroup.setName("safe-group");
+        try (Response response = testRealm.groups().add(safeGroup)) {
+            safeGroup.setId(ApiUtil.getCreatedId(response));
+        }
+
+        UserRepresentation user = createUser(testRealm, "normal-user");
+
+        runAs(realmName, "admin-cli", adminName, adminClient -> {
+            adminClient.realm(realmName).users().get(user.getId()).joinGroup(safeGroup.getId());
+        });
+
+        assertTrue(testRealm.users().get(user.getId()).groups().stream()
+                .anyMatch(g -> g.getName().equals("safe-group")));
+    }
+
+    @Test
+    public void testRealmAdminCanStillJoinUserToAdminGroup() {
+        String realmName = "test-realm";
+        RealmResource testRealm = createRealm(adminClient, realmName);
+        String realmAdminName = "full-admin";
+        createUser(testRealm, realmAdminName);
+        grantRealmManagementRole(testRealm, realmAdminName, AdminRoles.REALM_ADMIN);
+
+        GroupRepresentation adminGroup = new GroupRepresentation();
+        adminGroup.setName("realm-admin-group");
+        try (Response response = testRealm.groups().add(adminGroup)) {
+            adminGroup.setId(ApiUtil.getCreatedId(response));
+        }
+        grantRealmManagementRole(testRealm, adminGroup, AdminRoles.REALM_ADMIN);
+
+        UserRepresentation user = createUser(testRealm, "normal-user");
+
+        runAs(realmName, "admin-cli", realmAdminName, adminClient -> {
+            adminClient.realm(realmName).users().get(user.getId()).joinGroup(adminGroup.getId());
+        });
+
+        assertTrue(testRealm.users().get(user.getId()).groups().stream()
+                .anyMatch(g -> g.getName().equals("realm-admin-group")));
+    }
+
+    @Test
+    public void testManageUsersAdminCannotCreateUserWithAdminGroup() {
+        String realmName = "test-realm";
+        RealmResource testRealm = createRealm(adminClient, realmName);
+        String attackerName = "limited-admin";
+        createUser(testRealm, attackerName);
+        grantRealmManagementRole(testRealm, attackerName, AdminRoles.MANAGE_USERS);
+
+        GroupRepresentation adminGroup = new GroupRepresentation();
+        adminGroup.setName("realm-admin-group");
+        try (Response response = testRealm.groups().add(adminGroup)) {
+            adminGroup.setId(ApiUtil.getCreatedId(response));
+        }
+        grantRealmManagementRole(testRealm, adminGroup, AdminRoles.REALM_ADMIN);
+
+        assertThrows(ForbiddenException.class, () -> {
+            runAs(realmName, "admin-cli", attackerName, attackerClient -> {
+                UserRepresentation newUser = UserBuilder.create()
+                        .username("escalated-user")
+                        .email("escalated@keycloak.org")
+                        .firstName("First")
+                        .lastName("Last")
+                        .password("password")
+                        .enabled(true)
+                        .groups("/realm-admin-group")
+                        .build();
+                try (Response resp = attackerClient.realm(realmName).users().create(newUser)) {
+                    if (resp.getStatus() == Status.FORBIDDEN.getStatusCode()) {
+                        throw new ForbiddenException("Forbidden");
+                    }
+                }
+            });
+        });
+    }
+
+    @Test
+    public void testManageUsersAdminCannotJoinUserToGroupWithCompositeAdminRole() {
+        String realmName = "test-realm";
+        RealmResource testRealm = createRealm(adminClient, realmName);
+        String attackerName = "limited-admin";
+        createUser(testRealm, attackerName);
+        grantRealmManagementRole(testRealm, attackerName, AdminRoles.MANAGE_USERS);
+
+        testRealm.roles().create(RoleBuilder.create().name("sneaky-composite").build());
+        ClientRepresentation realmMgmt = testRealm.clients()
+                .findByClientId(Constants.REALM_MANAGEMENT_CLIENT_ID).get(0);
+        RoleRepresentation manageRealm = testRealm.clients().get(realmMgmt.getId())
+                .roles().get(AdminRoles.MANAGE_REALM).toRepresentation();
+        testRealm.roles().get("sneaky-composite").addComposites(List.of(manageRealm));
+
+        GroupRepresentation compositeGroup = new GroupRepresentation();
+        compositeGroup.setName("composite-admin-group");
+        try (Response response = testRealm.groups().add(compositeGroup)) {
+            compositeGroup.setId(ApiUtil.getCreatedId(response));
+        }
+
+        RoleRepresentation sneakyRole = testRealm.roles().get("sneaky-composite").toRepresentation();
+        testRealm.groups().group(compositeGroup.getId()).roles().realmLevel().add(List.of(sneakyRole));
+
+        UserRepresentation victim = createUser(testRealm, "target-user");
+
+        assertThrows(ForbiddenException.class, () -> {
+            runAs(realmName, "admin-cli", attackerName, attackerClient -> {
+                attackerClient.realm(realmName).users().get(victim.getId()).joinGroup(compositeGroup.getId());
+            });
+        });
+    }
+
+    @Test
+    public void testManageUsersAdminCannotAddOrgMemberToAdminGroupViaOrgEndpoint() {
+        String realmName = "test-realm";
+        RealmResource testRealm = createRealm(adminClient, realmName);
+
+        // enable organizations
+        RealmRepresentation realmRep = testRealm.toRepresentation();
+        realmRep.setOrganizationsEnabled(true);
+        testRealm.update(realmRep);
+
+        String attackerName = "limited-admin";
+        createUser(testRealm, attackerName);
+        grantRealmManagementRole(testRealm, attackerName, AdminRoles.MANAGE_USERS);
+
+        // create org + add member
+        OrganizationRepresentation org = new OrganizationRepresentation();
+        org.setName("test-org");
+        OrganizationDomainRepresentation domain = new OrganizationDomainRepresentation();
+        domain.setName("test-org.com");
+        org.addDomain(domain);
+        String orgId;
+        try (Response response = testRealm.organizations().create(org)) {
+            orgId = ApiUtil.getCreatedId(response);
+        }
+
+        UserRepresentation victim = createUser(testRealm, "target-user");
+        testRealm.organizations().get(orgId).members().addMember(victim.getId()).close();
+
+        // create org group and give it admin roles
+        GroupRepresentation adminGroup = new GroupRepresentation();
+        adminGroup.setName("org-admin-group");
+        String groupId;
+        try (Response response = testRealm.organizations().get(orgId).groups().addTopLevelGroup(adminGroup)) {
+            groupId = ApiUtil.getCreatedId(response);
+        }
+        adminGroup.setId(groupId);
+        // assign admin role via org groups API (realm groups API blocks org-related groups)
+        ClientRepresentation realmMgmt = testRealm.clients().findByClientId(Constants.REALM_MANAGEMENT_CLIENT_ID).get(0);
+        RoleRepresentation realmAdminRole = testRealm.clients().get(realmMgmt.getId()).roles().get(AdminRoles.REALM_ADMIN).toRepresentation();
+        testRealm.organizations().get(orgId).groups().group(groupId).roles().clientLevel(realmMgmt.getId()).add(List.of(realmAdminRole));
+
+        // limited admin should be forbidden from adding member to admin group via org endpoint
+        assertThrows(ForbiddenException.class, () -> {
+            runAs(realmName, "admin-cli", attackerName, attackerClient -> {
+                attackerClient.realm(realmName).organizations().get(orgId).groups().group(groupId).addMember(victim.getId());
+            });
+        });
+    }
+
+    private void addAdminApiScope(RealmResource realm, String clientDbId) {
+        realm.clientScopes().findAll().stream()
+                .filter(scope -> Constants.KEYCLOAK_ADMIN_API_SCOPE.equals(scope.getName()))
+                .findFirst()
+                .ifPresent(scope -> realm.clients().get(clientDbId).addDefaultClientScope(scope.getId()));
+    }
+
+    @Test
+    public void testManageUsersAdminCannotMoveGroupUnderAdminGroup() {
+        String realmName = "test-realm";
+        RealmResource testRealm = createRealm(adminClient, realmName);
+        UserRepresentation attacker = createUser(testRealm, "limited-admin");
+        grantRealmManagementRole(testRealm, attacker.getUsername(), AdminRoles.MANAGE_USERS);
+        UserRepresentation realmAdmin = createUser(testRealm, "realm-admin");
+        grantRealmManagementRole(testRealm, realmAdmin.getUsername(), AdminRoles.REALM_ADMIN);
+
+        String realmManagementId = testRealm.clients().findByClientId(Constants.REALM_MANAGEMENT_CLIENT_ID).get(0).getId();
+        RoleRepresentation realmAdminRole = testRealm.clients().get(realmManagementId).roles().get(AdminRoles.REALM_ADMIN).toRepresentation();
+        testRealm.roles().create(RoleBuilder.create().name("admin-composite").build());
+        testRealm.roles().get("admin-composite").addComposites(List.of(realmAdminRole));
+
+        GroupRepresentation adminGroup = GroupBuilder.create("admin-ancestor").build();
+        adminGroup.setId(ApiUtil.getCreatedId(testRealm.groups().add(adminGroup)));
+        testRealm.groups().group(adminGroup.getId()).roles().realmLevel()
+                .add(List.of(testRealm.roles().get("admin-composite").toRepresentation()));
+        // The destination has no direct roles: its ancestor grants realm-admin through a composite.
+        GroupRepresentation destination = GroupBuilder.create("destination").build();
+        destination.setId(ApiUtil.getCreatedId(testRealm.groups().group(adminGroup.getId()).subGroup(destination)));
+        GroupRepresentation ordinaryParent = GroupBuilder.create("ordinary-parent").build();
+        ordinaryParent.setId(ApiUtil.getCreatedId(testRealm.groups().add(ordinaryParent)));
+
+        GroupRepresentation source = GroupBuilder.create("source").build();
+        source.setId(ApiUtil.getCreatedId(testRealm.groups().add(source)));
+        testRealm.users().get(attacker.getId()).joinGroup(source.getId());
+
+        runAs(realmName, attacker.getUsername(), client -> {
+            try (Response response = client.realm(realmName).groups().group(ordinaryParent.getId()).subGroup(source)) {
+                assertEquals(Status.NO_CONTENT.getStatusCode(), response.getStatus());
+            }
+            try (Response response = client.realm(realmName).groups().group(destination.getId()).subGroup(source)) {
+                assertEquals(Status.FORBIDDEN.getStatusCode(), response.getStatus());
+            }
+        });
+
+        assertEquals(ordinaryParent.getId(), testRealm.groups().group(source.getId()).toRepresentation().getParentId());
+        assertFalse(testRealm.users().get(attacker.getId()).roles().clientLevel(realmManagementId).listEffective().stream()
+                .anyMatch(role -> AdminRoles.REALM_ADMIN.equals(role.getName())));
+
+        // A realm-local administrator can still move the group and grant the inherited roles.
+        runAs(realmName, realmAdmin.getUsername(), client -> {
+            try (Response response = client.realm(realmName).groups().group(destination.getId()).subGroup(source)) {
+                assertEquals(Status.NO_CONTENT.getStatusCode(), response.getStatus());
+            }
+        });
+        assertEquals(destination.getId(), testRealm.groups().group(source.getId()).toRepresentation().getParentId());
+        assertTrue(testRealm.users().get(attacker.getId()).roles().clientLevel(realmManagementId).listEffective().stream()
+                .anyMatch(role -> AdminRoles.REALM_ADMIN.equals(role.getName())));
+    }
+
+    @Test
+    public void testDelegatedAdminCannotMoveOrganizationGroupUnderAdminGroup() {
+        String realmName = "test-realm";
+        RealmResource testRealm = createRealm(adminClient, realmName);
+        RealmRepresentation rep = testRealm.toRepresentation();
+        rep.setOrganizationsEnabled(true);
+        testRealm.update(rep);
+
+        UserRepresentation attacker = createUser(testRealm, "limited-admin");
+        grantRealmManagementRole(testRealm, attacker.getUsername(), AdminRoles.MANAGE_USERS);
+        grantRealmManagementRole(testRealm, attacker.getUsername(), AdminRoles.MANAGE_ORGANIZATIONS);
+
+        OrganizationRepresentation organizationRep = new OrganizationRepresentation();
+        organizationRep.setName("test-org");
+        organizationRep.setEnabled(true);
+        String organizationId = ApiUtil.getCreatedId(testRealm.organizations().create(organizationRep));
+        OrganizationResource organization = testRealm.organizations().get(organizationId);
+        ApiUtil.getCreatedId(organization.members().addMember(attacker.getId()));
+
+        GroupRepresentation adminGroup = GroupBuilder.create("admin-group").build();
+        adminGroup.setId(ApiUtil.getCreatedId(organization.groups().addTopLevelGroup(adminGroup)));
+        ClientRepresentation realmManagement = testRealm.clients().findByClientId(Constants.REALM_MANAGEMENT_CLIENT_ID).get(0);
+        RoleRepresentation realmAdmin = testRealm.clients().get(realmManagement.getId()).roles().get(AdminRoles.REALM_ADMIN).toRepresentation();
+        organization.groups().group(adminGroup.getId()).roles().clientLevel(realmManagement.getId()).add(List.of(realmAdmin));
+
+        GroupRepresentation source = GroupBuilder.create("source").build();
+        source.setId(ApiUtil.getCreatedId(organization.groups().addTopLevelGroup(source)));
+        organization.groups().group(source.getId()).addMember(attacker.getId());
+        GroupRepresentation ordinaryParent = GroupBuilder.create("ordinary-parent").build();
+        ordinaryParent.setId(ApiUtil.getCreatedId(organization.groups().addTopLevelGroup(ordinaryParent)));
+
+        runAs(realmName, attacker.getUsername(), client -> {
+            try (Response response = client.realm(realmName).organizations().get(organizationId).groups()
+                    .group(ordinaryParent.getId()).addSubGroup(source)) {
+                assertEquals(Status.NO_CONTENT.getStatusCode(), response.getStatus());
+            }
+            try (Response response = client.realm(realmName).organizations().get(organizationId).groups()
+                    .group(adminGroup.getId()).addSubGroup(source)) {
+                assertEquals(Status.FORBIDDEN.getStatusCode(), response.getStatus());
+            }
+        });
+
+        assertEquals(ordinaryParent.getId(), organization.groups().group(source.getId()).toRepresentation(false).getParentId());
+        try (Response response = organization.groups().group(adminGroup.getId()).addSubGroup(source)) {
+            assertEquals(Status.NO_CONTENT.getStatusCode(), response.getStatus());
+        }
+        assertEquals(adminGroup.getId(), organization.groups().group(source.getId()).toRepresentation(false).getParentId());
     }
 
     private void grantRealmManagementRole(RealmResource testRealm, GroupRepresentation group, String role) {

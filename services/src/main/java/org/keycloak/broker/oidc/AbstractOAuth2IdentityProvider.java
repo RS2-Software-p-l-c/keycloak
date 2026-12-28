@@ -552,7 +552,7 @@ public abstract class AbstractOAuth2IdentityProvider<C extends OAuth2IdentityPro
                 }
                 context.setToken(response);
             } catch (IOException e) {
-                logger.debugf("Can't store expiration date in JSON token", e);
+                logger.debugf(e, "Can't store expiration date in JSON token");
             }
         }
 
@@ -792,11 +792,11 @@ public abstract class AbstractOAuth2IdentityProvider<C extends OAuth2IdentityPro
                     if (error.equals(ACCESS_DENIED)) {
                         return callback.cancelled(providerConfig);
                     } else if (error.equals(OAuthErrorException.LOGIN_REQUIRED) || error.equals(OAuthErrorException.INTERACTION_REQUIRED)) {
-                        return callback.error(providerConfig, error);
+                        return callback.error(providerConfig, Errors.IDENTITY_PROVIDER_LOGIN_FAILURE, error);
                     } else if (error.equals(OAuthErrorException.TEMPORARILY_UNAVAILABLE) && Constants.AUTHENTICATION_EXPIRED_MESSAGE.equals(errorDescription)) {
                         return callback.retryLogin(this.provider, authSession);
                     } else {
-                        return callback.error(providerConfig, Messages.IDENTITY_PROVIDER_UNEXPECTED_ERROR);
+                        return callback.error(providerConfig, Errors.IDENTITY_PROVIDER_ERROR, Messages.IDENTITY_PROVIDER_UNEXPECTED_ERROR);
                     }
                 }
 
@@ -922,25 +922,20 @@ public abstract class AbstractOAuth2IdentityProvider<C extends OAuth2IdentityPro
     protected BrokeredIdentityContext validateExternalTokenThroughUserInfo(EventBuilder event, String subjectToken, String subjectTokenType) {
         event.detail("validation_method", "user info");
 
-        SimpleHttpResponse response = null;
-        int status = 0;
+        JsonNode profile;
         try {
             String userInfoUrl = getProfileEndpointForValidation(event);
-            response = buildUserInfoRequest(subjectToken, userInfoUrl).asResponse();
-            status = response.getStatus();
+            try (SimpleHttpResponse response = buildUserInfoRequest(subjectToken, userInfoUrl).asResponse()) {
+                if (response.getStatus() != 200) {
+                    logger.debugf("Failed to invoke user info status: %d", response.getStatus());
+                    event.detail(Details.REASON, "user info call failure");
+                    event.error(Errors.INVALID_TOKEN);
+                    throw new ErrorResponseException(OAuthErrorException.INVALID_TOKEN, "invalid token", Response.Status.BAD_REQUEST);
+                }
+                profile = response.asJson();
+            }
         } catch (IOException e) {
             logger.debug("Failed to invoke user info for external exchange", e);
-        }
-        if (status != 200) {
-            logger.debugf("Failed to invoke user info status: %d", status);
-            event.detail(Details.REASON, "user info call failure");
-            event.error(Errors.INVALID_TOKEN);
-            throw new ErrorResponseException(OAuthErrorException.INVALID_TOKEN, "invalid token", Response.Status.BAD_REQUEST);
-        }
-        JsonNode profile = null;
-        try {
-            profile = response.asJson();
-        } catch (IOException e) {
             event.detail(Details.REASON, "user info call failure");
             event.error(Errors.INVALID_TOKEN);
             throw new ErrorResponseException(OAuthErrorException.INVALID_TOKEN, "invalid token", Response.Status.BAD_REQUEST);

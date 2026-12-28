@@ -160,7 +160,14 @@ public class AccessTokenIntrospectionProvider<T extends AccessToken> implements 
 
         ClientSessionContext clientSessionCtx = DefaultClientSessionContext.fromClientSessionAndScopeParameter(clientSession, token.getScope(), session);
         AccessToken smallToken = getAccessTokenFromStoredData(token);
-        return tokenManager.transformIntrospectionAccessToken(session, token, smallToken, userSession, clientSessionCtx);
+        AccessToken introspectionToken = tokenManager.transformIntrospectionAccessToken(session, token, smallToken, userSession, clientSessionCtx);
+
+        // Preserve the issued token's complete act claim after introspection mappers.
+        Object act = token.getOtherClaims().get(ACT);
+        if (act != null) {
+            introspectionToken.getOtherClaims().put(ACT, act);
+        }
+        return introspectionToken;
     }
 
     private AccessToken getAccessTokenFromStoredData(AccessToken token) {
@@ -182,6 +189,7 @@ public class AccessTokenIntrospectionProvider<T extends AccessToken> implements 
 
         // The cnf is not a claim controlled by the protocol mapper.
         newToken.setConfirmation(token.getConfirmation());
+
         return newToken;
     }
 
@@ -202,7 +210,7 @@ public class AccessTokenIntrospectionProvider<T extends AccessToken> implements 
         eventBuilder.session(this.token.getSessionId());
         UserSessionUtil.UserSessionValidationResult result = verifyUserSession();
         if (result.getError() != null) {
-            logger.debugf( "Introspection access token for " + token.getIssuedFor() + " client: " + result.getError());
+            logger.debugf("Introspection access token for %s client: %s", token.getIssuedFor(), result.getError());
             eventBuilder.detail(Details.REASON,  "Introspection access token for " + token.getIssuedFor() + " client: " + result.getError());
             eventBuilder.error(result.getError());
             return false;
@@ -213,7 +221,7 @@ public class AccessTokenIntrospectionProvider<T extends AccessToken> implements 
         this.user = userSession.getUser();
         eventBuilder.user(user);
         if (!TokenManager.isUserValid(session, realm, token, userSession.getUser())) {
-            logger.debugf("Could not find valid user from user session " + userSession.getId());
+            logger.debugf("Could not find valid user from user session %s", userSession.getId());
             eventBuilder.detail(Details.REASON, "Could not find valid user from user session " + userSession.getId());
             eventBuilder.error(user == null ? Errors.USER_NOT_FOUND : Errors.USER_DISABLED);
             return false;
